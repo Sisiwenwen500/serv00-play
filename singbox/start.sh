@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -32,11 +33,12 @@ if [ ! -x "$SB_BIN" ]; then
   fi
 fi
 
-# 提取 small.pl / serv00 真实可入站 IPv4（不依赖语言与英文表头）
-get_devil_ip() {
+# 获取 small.pl / serv00 真实直连主 IP（排除 web / cache 反代专用 IP）
+get_direct_ip() {
   local ip=""
   if command -v devil >/dev/null 2>&1; then
     ip=$(LC_ALL=C devil vhost list all 2>/dev/null \
+      | grep -Eiv 'web[0-9]*\.|cache[0-9]*\.' \
       | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' \
       | grep -Ev '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)' \
       | head -n 1)
@@ -47,12 +49,21 @@ get_devil_ip() {
   printf '%s' "$ip"
 }
 
+# 判断当前证书是否为正规 CA 签发证书（签发者与主体不一致）
+is_ca_cert() {
+  [ -s "$CERT_FILE" ] || return 1
+  local subj iss
+  subj="$(openssl x509 -noout -subject -in "$CERT_FILE" 2>/dev/null | sed 's/^subject=//')"
+  iss="$(openssl x509 -noout -issuer -in "$CERT_FILE" 2>/dev/null | sed 's/^issuer=//')"
+  [ -n "$subj" ] && [ -n "$iss" ] && [ "$subj" != "$iss" ]
+}
+
 jq_val() {
   local expr="$1"
   jq -r "$expr // empty" "$CONFIG_META" 2>/dev/null | sed 's/^null$//'
 }
 
-# 读取 singbox.json 字段（兼容原版 serv00-play 与扩展字段）
+# 读取配置字段
 TYPE="${TYPE_ARG:-$(jq_val '.TYPE')}"
 VMPORT="$(jq_val '.VMPORT')"
 HY2IP="$(jq_val '.HY2IP')"
@@ -64,32 +75,34 @@ VMDOMAIN="$(jq_val '.VMDOMAIN // .DOMAIN // .ARGO_DOMAIN')"
 HY2DOMAIN="$(jq_val '.HY2DOMAIN')"
 HY2SNI="$(jq_val '.HY2SNI')"
 ARGO_AUTH="$(jq_val '.ARGO_AUTH')"
-ARGO_DOMAIN="$(jq_val '.ARGO_DOMAIN')"
 
-# 基础字段兜底与规范化
 if [ -z "$UUID" ]; then
   UUID="$(uuidgen | tr 'A-Z' 'a-z')"
 fi
 HY2_PASS="${HY2PASS:-$UUID}"
-HY2_SNI="${HY2SNI:-www.bing.com}"
 
-# 规范化 WS 路径（去掉多余的 ?ed=2048 与重复斜杠）
+# 规范化 WebSocket 路径（去除 ?ed=2048 与多余斜杠）
 WSPATH="${WSPATH%%\?*}"
 WSPATH="/${WSPATH#/}"
 [ "$WSPATH" = "/" ] && WSPATH="/serv00"
 
-# 自动修正无效的 HY2IP（解决原版写入 :: 或出站 IP 导致不通的问题）
-REAL_IP="$(get_devil_ip)"
+REAL_IP="$(get_direct_ip)"
 if [ -z "$HY2IP" ] || [ "$HY2IP" = "::" ] || [ "$HY2IP" = "0.0.0.0" ] || [ "$HY2IP" = "null" ]; then
   HY2IP="$REAL_IP"
 fi
 NODE_HOST="${HY2DOMAIN:-$HY2IP}"
 
-# 确保自签证书存在（使用绝对路径，防止保活/定时任务工作目录不同导致加载失败）
+if [ -n "$HY2DOMAIN" ]; then
+  HY2_SNI="${HY2SNI:-$HY2DOMAIN}"
+else
+  HY2_SNI="${HY2SNI:-www.bing.com}"
+fi
+
+# 证书不存在时自动签发 ECDSA 自签证书（绝对路径）
 ensure_cert() {
   if [ ! -s "$CERT_FILE" ] || [ ! -s "$KEY_FILE" ]; then
-    yellow "正在生成 Hysteria2 自签证书 (CN=${HY2_SNI})..."
-    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    yellow "未检测到已有证书，正在生成自签证书 (CN=${HY2_SNI})..."
+    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
       -keyout "$KEY_FILE" -out "$CERT_FILE" \
       -subj "/CN=${HY2_SNI}" \
       -addext "subjectAltName=DNS:${HY2_SNI}" \
@@ -102,7 +115,7 @@ ensure_cert() {
   fi
 }
 
-# 动态组装高兼容性 sing-box config.json（兼容 sing-box 1.8 ~ 1.12+ 及主流客户端）
+# 生成跨内核与跨客户端兼容的 sing-box config.json
 build_config() {
   local inbounds_json=""
   local has_inbound=0
@@ -193,7 +206,7 @@ ${inbounds_json}
 EOF
 }
 
-# 生成跨客户端兼容的分享链接（list）和 Clash/Mihomo 节点片段
+# 导出标准分享链接 (list) 与 Clash/Mihomo 节点片段 (clash_proxies.yaml)
 export_links() {
   local host_tag
   host_tag="$(hostname -s 2>/dev/null || echo 'smallpl')"
@@ -206,10 +219,32 @@ proxies:
 EOF
 
   if [[ "$HY2PORT" =~ ^[0-9]+$ ]] && [ "$HY2PORT" -gt 0 ]; then
-    local hy2_url="hysteria2://${hy2_pass_enc}@${NODE_HOST}:${HY2PORT}?insecure=1&sni=${HY2_SNI}&alpn=h3#${host_tag}-hy2"
-    printf '%s\n' "$hy2_url" >> "$LIST_FILE"
+    if is_ca_cert; then
+      # 正规 CA 证书模式：无 insecure 参数，Xray 26+ 与 sing-box 零警告直连
+      local hy2_url="hysteria2://${hy2_pass_enc}@${NODE_HOST}:${HY2PORT}?sni=${HY2_SNI}&alpn=h3#${host_tag}-hy2"
+      printf '%s\n' "$hy2_url" >> "$LIST_FILE"
 
-    cat >> "$CLASH_FILE" <<EOF
+      cat >> "$CLASH_FILE" <<EOF
+  - name: "${host_tag}-hy2"
+    type: hysteria2
+    server: "${NODE_HOST}"
+    port: ${HY2PORT}
+    password: "${HY2_PASS}"
+    sni: "${HY2_SNI}"
+    alpn:
+      - h3
+    skip-cert-verify: false
+    up: "50 Mbps"
+    down: "200 Mbps"
+EOF
+    else
+      # 自签证书兜底模式：附带 64 位 pinSHA256 兼容 Xray 26+
+      local cert_sha256
+      cert_sha256="$(openssl x509 -noout -fingerprint -sha256 -in "$CERT_FILE" 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+      local hy2_url="hysteria2://${hy2_pass_enc}@${NODE_HOST}:${HY2PORT}?sni=${HY2_SNI}&alpn=h3&pinSHA256=${cert_sha256}#${host_tag}-hy2"
+      printf '%s\n' "$hy2_url" >> "$LIST_FILE"
+
+      cat >> "$CLASH_FILE" <<EOF
   - name: "${host_tag}-hy2"
     type: hysteria2
     server: "${NODE_HOST}"
@@ -222,11 +257,11 @@ EOF
     up: "50 Mbps"
     down: "200 Mbps"
 EOF
+    fi
   fi
 
   if [[ "$VMPORT" =~ ^[0-9]+$ ]] && [ "$VMPORT" -gt 0 ]; then
     if [ -n "$VMDOMAIN" ]; then
-      # 走 small.pl WWW 反代或 Argo 的 TLS 443 模式
       local vmess_json vmess_b64
       vmess_json=$(cat <<EOF
 {"v":"2","ps":"${host_tag}-vmess-tls","add":"${VMDOMAIN}","port":"443","id":"${UUID}","aid":"0","scy":"auto","net":"ws","type":"none","host":"${VMDOMAIN}","path":"${WSPATH}","tls":"tls","sni":"${VMDOMAIN}","alpn":"http/1.1"}
@@ -253,7 +288,6 @@ EOF
         Host: "${VMDOMAIN}"
 EOF
     else
-      # 无域名反代时的直连非 TLS 模式
       local vmess_json vmess_b64
       vmess_json=$(cat <<EOF
 {"v":"2","ps":"${host_tag}-vmess-direct","add":"${NODE_HOST}","port":"${VMPORT}","id":"${UUID}","aid":"0","scy":"auto","net":"ws","type":"none","host":"${NODE_HOST}","path":"${WSPATH}","tls":""}
@@ -281,7 +315,6 @@ EOF
   fi
 }
 
-# 启动主流程
 build_config
 
 if ! "$SB_BIN" check -c "$SB_CONFIG" >/dev/null 2>&1; then
@@ -304,7 +337,6 @@ if ! pgrep -u "$USER" -f "serv00sb" >/dev/null 2>&1; then
   sleep 1
 fi
 
-# 若配置了 Argo Token 且存在 cloudflared，一并拉起
 if [ -n "$ARGO_AUTH" ] && [ -x "${SCRIPT_DIR}/cloudflared" ]; then
   if ! pgrep -u "$USER" -f "cloudflared" >/dev/null 2>&1; then
     nohup "${SCRIPT_DIR}/cloudflared" tunnel --edge-ip-version auto --no-autoupdate --protocol http2 run --token "$ARGO_AUTH" >/dev/null 2>&1 &
@@ -316,9 +348,9 @@ export_links
 if pgrep -u "$USER" -f "serv00sb" >/dev/null 2>&1; then
   green "serv00sb 启动成功！节点链接已写入：${LIST_FILE}"
   if [ "$KEEP_MODE" != "keep" ]; then
-    echo "================ 通用节点链接 (v2rayN / 小火箭 / Nekobox / Sing-box) ================"
+    echo "================ 通用节点链接 (Xray / sing-box / 小火箭 / Nekobox) ================"
     cat "$LIST_FILE"
-    echo "===================================================================================="
+    echo "==================================================================================="
   fi
 else
   red "serv00sb 启动失败，请检查日志：${SB_LOG}"
