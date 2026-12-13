@@ -1,17 +1,10 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -u
 
-# 定义需要检查和终止的进程名
-processes=("cloudflare" "serv00sb")
+pkill -u "$USER" -f "serv00sb" >/dev/null 2>&1 || true
+pkill -u "$USER" -f "cloudflared" >/dev/null 2>&1 || true
+sleep 1
 
-for process in "${processes[@]}"; do
-  # 查找进程 ID
-  pids=$(pgrep "$process")
-
-  if [ -n "$pids" ]; then
-    echo "Killing process: $process (PIDs: $pids)"
-    # 逐个杀死进程
-    for pid in $pids; do
-      kill -9 "$pid"
-    done
-  fi
-done
+if pgrep -u "$USER" -f "serv00sb" >/dev/null 2>&1; then
+  pkill -9 -u "$USER" -f "serv00sb" >/dev/null 2>&1 || true
+fi
